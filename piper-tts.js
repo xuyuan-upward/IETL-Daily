@@ -251,6 +251,23 @@ function cachePut(text, url) {
 }
 
 /* ------------------------------------------------------------
+   句群级缓存：按「语音包 + 单个句群文本」缓存合成好的音频。
+   「点某句 / ←→ 切句」时朗读文本是「目标句到段尾」的后缀，
+   整段 key 每次不同；有了句群缓存，已合成过的句子直接复用，
+   只补合成新出现的那一句，切句不再整段重新推理。
+   ------------------------------------------------------------ */
+const GROUP_CACHE_LIMIT = 160;
+const groupCache = new Map();
+
+function groupCachePut(key, blob) {
+  if (groupCache.has(key)) groupCache.delete(key);   // 刷新 LRU 位置
+  groupCache.set(key, blob);
+  while (groupCache.size > GROUP_CACHE_LIMIT) {
+    groupCache.delete(groupCache.keys().next().value);
+  }
+}
+
+/* ------------------------------------------------------------
    句群切分与停顿拼接：模拟母语者说话的自然节奏
    - 句末（. ! ?）后停顿约 0.45s
    - 长句中的逗号/分号等意群边界停顿约 0.28s
@@ -338,18 +355,36 @@ function encodeWav(samples, sampleRate) {
   return new Blob([buffer], { type: 'audio/x-wav' });
 }
 
-/** 逐句群合成，组间插入静音，拼成一个完整 WAV */
-async function synthesizeWithPauses(session, text, onProgress) {
+/** 逐句群合成，组间插入静音，拼成一个完整 WAV。
+ *  句群级缓存命中时不重新推理，也不触发合成进度条。 */
+async function synthesizeWithPauses(session, text, onProgress, voiceId) {
   const groups = senseGroups(text);
-  if (groups.length <= 1) return session.predict(text);
+  if (!groups.length) throw new Error('没有可朗读的文本');
+
+  const keys = groups.map((g) => voiceId + '|' + g.text);
+  const blobs = groups.map((g, i) => groupCache.get(keys[i]) || null);
+  const pending = blobs.reduce((n, b) => n + (b ? 0 : 1), 0);
+
+  // 只有一个句群且已缓存：直接返回，无需解码/重编码
+  if (groups.length === 1 && blobs[0]) return blobs[0];
 
   const buffers = [];
+  let done = 0;
   for (let i = 0; i < groups.length; i++) {
-    progressText = '合成语音 ' + (i + 1) + '/' + groups.length + ' · ' +
-                   Math.min(99, Math.round((i + 1) / groups.length * 100)) + '%（句群停顿）';
-    if (onProgress) onProgress(i + 1, groups.length);
-    const blob = await session.predict(groups[i].text);
-    if (!blob || !blob.size) throw new Error('离线合成返回了空音频');
+    let blob = blobs[i];
+    if (!blob) {
+      done += 1;
+      progressText = '合成语音 ' + done + '/' + pending + ' · ' +
+                     Math.min(99, Math.round(done / pending * 100)) + '%（句群停顿）';
+      if (onProgress) onProgress(done, pending);
+      blob = await session.predict(groups[i].text);
+      if (!blob || !blob.size) throw new Error('离线合成返回了空音频');
+      groupCachePut(keys[i], blob);
+    }
+    if (groups.length === 1) {
+      // 单句群：仍保持返回原始 WAV，不做拼接
+      return blob;
+    }
     const ab = await getAudioCtx().decodeAudioData(await blob.arrayBuffer());
     buffers.push({ buf: ab, pause: groups[i].pause });
   }
@@ -374,8 +409,10 @@ let speakQueue = Promise.resolve();
 async function doSpeak(key, onProgress) {
   const s = await init(onProgress);
   // key = voiceId|text：合成前必须剥离语音包前缀，否则会把前缀也读出来
-  const text = key.slice(key.indexOf('|') + 1);
-  const blob = await synthesizeWithPauses(s, text, onProgress);
+  const sep = key.indexOf('|');
+  const voiceId = key.slice(0, sep);
+  const text = key.slice(sep + 1);
+  const blob = await synthesizeWithPauses(s, text, onProgress, voiceId);
   if (!blob || !blob.size) throw new Error('离线合成返回了空音频');
 
   const url = URL.createObjectURL(blob);
