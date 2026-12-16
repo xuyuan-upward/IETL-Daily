@@ -1028,12 +1028,13 @@
       if (this.state !== 'playing') return;
       if (this.index >= this.queue.length) {
         if (this.loop) { this.index = 0; }
-        else { this.stop(); return; }
+        else { SentenceNav.reset(); this.stop(); return; }
       }
       // 整篇播放时跟随该段卡片上设置的倍速
       const para = ParaPlayers.paras[this.index];
       if (para) this.rate = para.rate;
       if (this.onIndexChange) this.onIndexChange(this.index);
+      SentenceNav.current = { paraIdx: this.index, sentIdx: 0 };
 
       // 整篇播放也启用逐词流式高亮
       const text = this.queue[this.index];
@@ -1199,6 +1200,9 @@
     spans: [],      // 当前段落的 .sentence span（与 sents 一一对应）
     sents: [],      // [{ start, end, frac0, frac1 }] 字符偏移 + 时间权重区间
     cur: -1,
+    offset: 0,      // 本轮朗读从段落内第几句开始（供键盘导航换算全局句序）
+    paraIdx: -1,    // 当前绑定的段落卡片下标
+    onSentenceChange: null,
     _raf: 0,
     _token: 0,
 
@@ -1243,6 +1247,8 @@
       this.spans = spans.slice(0, n);
       this.sents = items;
       this.cur = -1;
+      this.offset = spanOffset || 0;
+      this.paraIdx = Number(card.dataset.idx);
       return true;
     },
 
@@ -1303,6 +1309,11 @@
           sp.classList.remove('sentence-reading', 'sentence-read');
         }
       }
+      if (this.onSentenceChange) {
+        try {
+          this.onSentenceChange({ paraIdx: this.paraIdx, sentIdx: this.offset + idx });
+        } catch (e) { /* 忽略 */ }
+      }
     },
 
     /** 清除高亮、停止跟踪 */
@@ -1313,6 +1324,8 @@
       this.spans = [];
       this.sents = [];
       this.cur = -1;
+      this.offset = 0;
+      this.paraIdx = -1;
     }
   };
 
@@ -1392,6 +1405,9 @@
         if (sub) speakText = sub;
       }
 
+      // 记录当前朗读位置，供键盘 ←/→ 在「播到哪一句」的基础上续接
+      SentenceNav.current = { paraIdx: this.activeIdx, sentIdx: startSent };
+
       // 绑定当前段落的逐词高亮
       const card = document.querySelector('#practice-list .practice-card[data-idx="' + this.activeIdx + '"]');
       if (card && card.scrollIntoView) {
@@ -1424,6 +1440,7 @@
           self.activeIdx = 0;                  // 勾了「循环全文」：回到第一段继续
           self._speakLoop(token);
         } else {
+          SentenceNav.reset();                 // 自然播完，清空续播位置
           self.stop();                         // 已是最后一段，结束
         }
       });
@@ -1485,6 +1502,105 @@
       updateParaUI();
     }
   };
+
+  /* ==========================================================
+     句子级键盘导航（← 上一句 / → 下一句 / 空格 播放暂停）
+     现有播放有两套：TTS 整篇（按段落）与 ParaPlayers 逐段。
+     方向键统一通过 ParaPlayers.restartFrom(段, 句) 从目标句开始读。
+     ========================================================== */
+  const SentenceNav = {
+    current: null,   // { paraIdx, sentIdx }，最近一次朗读/导航到的句子
+
+    reset() { this.current = null; },
+
+    /** 当前页面按显示顺序展开的全部句子 */
+    entries() {
+      const out = [];
+      $$('#practice-list .practice-card').forEach((card) => {
+        const paraIdx = Number(card.dataset.idx);
+        Array.from(card.querySelectorAll('.seg-text-en .sentence')).forEach((span, sentIdx) => {
+          if (span.textContent.trim()) out.push({ paraIdx: paraIdx, sentIdx: sentIdx });
+        });
+      });
+      return out;
+    },
+
+    /** 先从 DOM 里的高亮/起点同步，避免 current 落后于实际播放位置 */
+    fromDom() {
+      const card = document.querySelector('#practice-list .practice-card.is-active, #practice-list .practice-card.is-playing');
+      if (!card) return null;
+      const paraIdx = Number(card.dataset.idx);
+      const spans = Array.from(card.querySelectorAll('.seg-text-en .sentence'));
+      let si = spans.findIndex((s) => s.classList.contains('sentence-reading'));
+      if (si < 0) si = spans.findIndex((s) => s.classList.contains('sentence-start'));
+      if (si < 0) return null;
+      return { paraIdx: paraIdx, sentIdx: si };
+    },
+
+    /** 在展开列表中定位当前句；找不到返回 -1 */
+    locate(list) {
+      const pos = this.fromDom() || this.current;
+      if (!pos) return -1;
+      return list.findIndex((x) => x.paraIdx === pos.paraIdx && x.sentIdx === pos.sentIdx);
+    },
+
+    /** 给目标句打蓝色起点标记 */
+    mark(pos) {
+      $$('#practice-list .sentence.sentence-start').forEach((s) => s.classList.remove('sentence-start'));
+      const card = document.querySelector('#practice-list .practice-card[data-idx="' + pos.paraIdx + '"]');
+      if (!card) return;
+      const spans = card.querySelectorAll('.seg-text-en .sentence');
+      const el = spans[pos.sentIdx];
+      if (el) el.classList.add('sentence-start');
+    },
+
+    /** 从指定句开始播放（会继续读到后续句子/段落） */
+    playAt(pos) {
+      if (!pos) return;
+      this.current = { paraIdx: pos.paraIdx, sentIdx: pos.sentIdx };
+      ParaPlayers.restartFrom(pos.paraIdx, pos.sentIdx);
+      // restartFrom 内部的 TTS.stop()/SentTracker.detach() 会清掉旧标记，所以放在播放启动之后再打起点标记
+      this.mark(pos);
+    },
+
+    /** ←/→：上一句 / 下一句 */
+    step(delta) {
+      const list = this.entries();
+      if (!list.length) { toast('还没有可朗读的英文内容', 'err'); return; }
+      const active = ParaPlayers.state !== 'idle' || TTS.state !== 'idle';
+      const cur = this.locate(list);
+      let idx;
+      if (cur < 0) {
+        idx = 0;   // 尚未播放过：往哪个方向都从第一句开始
+      } else {
+        idx = cur + delta;
+        if (idx < 0 || idx >= list.length) {
+          if (active) {
+            toast(delta < 0 ? '已经是第一句' : '已经是最后一句', null, 1400);
+            return;
+          }
+          idx = idx < 0 ? 0 : list.length - 1;   // 空闲时停在边界句上重播
+        }
+      }
+      this.playAt(list[idx]);
+    }
+  };
+
+  /** 空格：播放 / 暂停（整篇 TTS 与逐段播放器各自接续） */
+  function togglePlayback() {
+    if (ParaPlayers.state === 'playing') { ParaPlayers.pause(); return; }
+    if (ParaPlayers.state === 'paused') { ParaPlayers.resume(); return; }
+    if (TTS.state === 'playing') { TTS.pause(); return; }
+    if (TTS.state === 'paused') { TTS.resume(); return; }
+
+    const list = SentenceNav.entries();
+    if (!list.length) { toast('还没有可朗读的英文内容', 'err'); return; }
+
+    // 空闲时：有上次停留的句子就从那里继续，否则从头播放全文
+    const cur = SentenceNav.locate(list);
+    if (cur >= 0) SentenceNav.playAt(list[cur]);
+    else TTS.playAll();
+  }
 
   /** 同步每段卡片上的 UI 状态（播放中高亮、循环点亮、按钮文字） */
   function updateParaUI() {
@@ -2878,15 +2994,43 @@
       try { if (TTS._audio) TTS._audio.pause(); } catch (e) { /* 忽略 */ }
     });
 
-    // 快捷键：Ctrl+Enter 翻译，Ctrl+S 保存
+    // 快捷键：Ctrl+Enter 翻译，Ctrl+S 保存；←/→ 上一句/下一句，空格 播放/暂停
     document.addEventListener('keydown', (e) => {
-      if (!(e.ctrlKey || e.metaKey)) return;
-      if (e.key === 'Enter') {
+      if (e.ctrlKey || e.metaKey) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          $('#btn-translate').click();
+        } else if (e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          saveDiary();
+        }
+        return;
+      }
+      if (e.altKey || e.isComposing) return;
+
+      // 在输入框 / 下拉框里打字时不抢占按键
+      const t = e.target;
+      const tag = t && t.tagName ? t.tagName : '';
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (t && t.isContentEditable)) return;
+
+      const isArrow = e.key === 'ArrowLeft' || e.key === 'ArrowRight';
+      const isSpace = e.key === ' ' || e.key === 'Spacebar' || e.code === 'Space';
+      if (!isArrow && !isSpace) return;
+
+      // 页面上还没有可朗读内容时不拦截（保留浏览器默认行为）
+      const hasContent = ParaPlayers.state !== 'idle' || TTS.state !== 'idle' || SentenceNav.entries().length > 0;
+      if (!hasContent) return;
+
+      if (isArrow) {
+        if (e.shiftKey) return;
         e.preventDefault();
-        $('#btn-translate').click();
-      } else if (e.key.toLowerCase() === 's') {
+        if (e.repeat) return;
+        SentenceNav.step(e.key === 'ArrowRight' ? 1 : -1);
+      } else {
+        if (e.shiftKey) return;
         e.preventDefault();
-        saveDiary();
+        if (e.repeat) return;
+        togglePlayback();
       }
     });
   }
@@ -2952,7 +3096,7 @@
       document.addEventListener('wheel', hold, { passive: true, capture: true });
       document.addEventListener('keydown', (e) => {
         if (/^(INPUT|TEXTAREA)$/.test((e.target && e.target.tagName) || '')) return;
-        if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End| )$/.test(e.key)) hold();
+        if (/^(ArrowUp|ArrowDown|PageUp|PageDown|Home|End)$/.test(e.key)) hold();
       });
       setInterval(() => this._tick(), this.TICK_MS);
     },
@@ -2997,6 +3141,7 @@
 
     // TTS
     TTS.onIndexChange = highlightParagraph;
+    SentTracker.onSentenceChange = function (pos) { SentenceNav.current = pos; };
     TTS.loadVoices();
     if (TTS.supported) {
       speechSynthesis.onvoiceschanged = () => TTS.loadVoices();
